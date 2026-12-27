@@ -20,6 +20,7 @@
 #include "libqos/qgraph.h"
 #include "libqos/pci.h"
 #include "block/nvme.h"
+#include "read-ahead-starts.h"
 
 typedef struct QNvme QNvme;
 
@@ -218,6 +219,12 @@ static void nvme_init_cq(nvme_ctrl *ctrl, nvme_cq *cq, uint16_t db_idx,
 
     cq->phys_cqe = guest_alloc(ctrl->alloc, sizeof(NvmeCqe) * size);
     g_assert(cq->phys_cqe);
+    /*
+     * A driver clears the entries' phase tags first. A test with the command
+     * line of the one before it runs on that one's QEMU, reset, whose memory
+     * still holds its answers.
+     */
+    qtest_memset(ctrl->pdev->bus->qts, cq->phys_cqe, 0, sizeof(NvmeCqe) * size);
 
     g_test_message("cq %p db_idx %u cqe 0x%" PRIx64, cq, db_idx, cq->phys_cqe);
     cq->head = 0;
@@ -1713,6 +1720,254 @@ static void nvmetest_trim_slow(void *obj, void *data, QGuestAllocator *alloc)
     flush_test_end(&t);
 }
 
+static void stall_status(QTestState *qts, const char *want)
+{
+    QDict *rsp = qtest_qmp(qts, "{ 'execute': 'query-status' }");
+
+    g_assert_cmpstr(qdict_get_str(qdict_get_qdict(rsp, "return"), "status"),
+                    ==, want);
+    qobject_unref(rsp);
+}
+
+/*
+ * A disk that does not answer: after 25 s of the guest's clock the VM stands
+ * still. The tests hold its write as the flushes' tests do, so that no answer
+ * depends on how long the host takes: in blkdebug, until the test lets it go,
+ * or by a limit of the drive's rate, which counts the guest's clock and which
+ * QEMU's drain lifts.
+ */
+static void stall_wait(FlushTest *t)
+{
+    qtest_clock_step(t->qts, 24 * NANOSECONDS_PER_SECOND);
+    stall_status(t->qts, "running");
+    g_assert_false(nvme_cqe_pending(&t->cq[0]));
+    qtest_clock_step(t->qts, 2 * NANOSECONDS_PER_SECOND);
+    qtest_qmp_eventwait(t->qts, "STOP");
+    stall_status(t->qts, "io-error");
+    g_assert_false(nvme_cqe_pending(&t->cq[0]));
+}
+
+/* The VM goes on by itself as the write has its answer. */
+static void nvmetest_stall(void *obj, void *data, QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    io_send_held(&t, &t.sq[0], NVME_CMD_WRITE, 1, "pwritev", "write");
+    stall_wait(&t);
+    let_go(&t, "write");
+    qtest_qmp_eventwait(t.qts, "RESUME");
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    flush_test_end(&t);
+}
+
+/* One that is paused while it waits for its disk stays paused. */
+static void nvmetest_stall_stop(void *obj, void *data, QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    flush_limit_write(&t, 0, 1);
+    stall_wait(&t);
+    /* It ends as the disk has answered. */
+    qtest_qmp_assert_success(t.qts, "{ 'execute': 'stop' }");
+    stall_status(t.qts, "paused");
+    g_usleep(200 * 1000);
+    stall_status(t.qts, "paused");
+    qtest_qmp_assert_success(t.qts, "{ 'execute': 'cont' }");
+    stall_status(t.qts, "running");
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    flush_test_end(&t);
+}
+
+/*
+ * One whose state is saved while it waits for its disk never runs beside the
+ * saved state, though the disk answers while QEMU stops the VM for the save.
+ */
+static void nvmetest_stall_save(void *obj, void *data, QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    flush_limit_write(&t, 0, 1);
+    stall_wait(&t);
+    save_vm(&t);
+    stall_status(t.qts, "postmigrate");
+    qtest_qmp_assert_success(t.qts, "{ 'execute': 'cont' }");
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    flush_test_end(&t);
+}
+
+/*
+ * One whose save fails runs on once its disk has answered. No VM of two
+ * namespaces can be saved.
+ */
+static void nvmetest_stall_unsaved(void *obj, void *data,
+                                   QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    flush_limit_write(&t, 0, 1);
+    stall_wait(&t);
+    qtest_qmp_assert_success(t.qts, "{ 'execute': 'migrate', 'arguments': "
+                             "{ 'uri': 'exec:cat > /dev/null' } }");
+    qtest_qmp_eventwait(t.qts, "RESUME");
+    stall_status(t.qts, "running");
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    flush_test_end(&t);
+}
+
+/*
+ * A VM that stands still for its disk can be turned off: QEMU gives the disk
+ * some seconds more, and ends though it never answers.
+ */
+static void nvmetest_stall_end(void *obj, void *data, QGuestAllocator *alloc)
+{
+    FlushTest t = {};
+
+    flush_test_start(&t, obj, alloc);
+    io_send_held(&t, &t.sq[0], NVME_CMD_WRITE, 1, "pwritev", "write");
+    stall_wait(&t);
+    qtest_qmp_send(t.qts, "{ 'execute': 'quit' }");
+    /* It kills a QEMU that has not ended after 30 s or more, and fails. */
+    qtest_wait_qemu(t.qts);
+    qos_invalidate_command_line();
+}
+
+/*
+ * Reading ahead, in QEMUs of the test's own, whose command line is the usual
+ * one but for the controller's drive, which has @drive in place of its name
+ */
+static QTestState *ahead_vm_start(FlushTest *t, const char *dir,
+                                  const char *disk, const char *drive,
+                                  const char *more)
+{
+    g_auto(GStrv) parts = g_strsplit(qos_get_current_command_line(),
+                                     "drive=drv0", -1);
+    g_autofree char *cmdline = NULL;
+    QGuestAllocator *alloc;
+    QTestState *qts;
+    QNvme *nvme;
+
+    g_assert_cmpint(g_strv_length(parts), ==, 2);
+    cmdline = g_strdup_printf("%s%s%s -drive id=disk,if=none,format=raw,file=%s"
+                              "%s 2>%s/log", parts[0], drive, parts[1], disk,
+                              more, dir);
+    qts = qtest_init(cmdline);
+    nvme = qos_allocate_objects(qts, &alloc);
+    flush_test_start(t, nvme, alloc);
+    return qts;
+}
+
+/* A start of a guest that reads its disk of @mib MiB at each of @reads */
+static Start start_reading(const char *dir, unsigned mib, const char *cache,
+                           const int *reads)
+{
+    g_autofree char *disk = read_ahead_disk(dir, mib);
+    g_autofree char *drive = g_strdup_printf(
+        "drive=disk,read-ahead=%s/" READ_AHEAD_LIST
+        ",x-read-ahead-seconds=1", dir);
+    FlushTest t = {};
+    QTestState *qts = ahead_vm_start(&t, dir, disk, drive, cache);
+    Start start;
+
+    for (; *reads >= 0; reads++) {
+        nvme_submit(&t.sq[0], NVME_CMD_READ, 1, 1, t.buf, *reads * 2, 0, 7);
+        io_done(&t.sq[0], 1, NVME_SUCCESS);
+    }
+    start = read_ahead_said(dir, cache);
+    flush_test_end(&t);
+    qtest_quit(qts);
+    return start;
+}
+
+/* What a start reads, the next has in memory before */
+static void nvmetest_read_ahead(void *obj, void *data, QGuestAllocator *alloc)
+{
+    char *dir = read_ahead_dir();
+    Start s = start_reading(dir, 64, ",cache=writeback", far_reads());
+
+    g_assert_true(s.said);
+    g_assert_cmpint(s.ahead, ==, 0);
+    g_assert_cmpint(s.reads, ==, 33);
+    g_assert_cmpint(s.listed, ==, 0);
+    g_assert_cmpint(s.saved, ==, 2);
+
+    s = start_reading(dir, 64, ",cache=writeback", far_reads());
+    g_assert_cmpint(s.ahead, ==, 2);
+    g_assert_cmpint(s.reads, ==, 33);
+    g_assert_cmpint(s.listed, ==, 33);
+    g_assert_cmpint(s.saved, ==, 2);
+
+    /* Without the host's page cache there is no use in it */
+    s = start_reading(dir, 64, ",cache=none", far_reads());
+    g_assert_false(s.said);
+    read_ahead_dir_end(dir);
+}
+
+/*
+ * A guest's read on a disk that does four in a second, with 32 more to be read
+ * ahead. It waits behind two of them at most, not behind as many as a quick
+ * disk has under way.
+ */
+static void nvmetest_read_ahead_slow_disk(void *obj, void *data,
+                                          QGuestAllocator *alloc)
+{
+    char *dir = read_ahead_dir();
+    g_autofree char *disk = read_ahead_disk(dir, 64);
+    g_autofree char *drive = g_strdup_printf(
+        "drive=disk,read-ahead=%s/" READ_AHEAD_LIST
+        ",x-read-ahead-seconds=1", dir);
+    FlushTest t = {};
+    QTestState *qts;
+    gint64 begun;
+
+    start_reading(dir, 64, ",cache=writeback", far_reads());
+
+    qts = ahead_vm_start(&t, dir, disk, drive,
+                         ",cache=writeback,throttling.iops-read=4");
+    /* The drive lets the first few through at once and makes up for them */
+    g_usleep(2 * G_USEC_PER_SEC);
+    /* Not one that the list names */
+    begun = g_get_monotonic_time();
+    nvme_submit(&t.sq[0], NVME_CMD_READ, 1, 1, t.buf, 0, 0, 7);
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    g_assert_cmpint(g_get_monotonic_time() - begun, <, 1500 * 1000);
+
+    flush_test_end(&t);
+    qtest_quit(qts);
+    read_ahead_dir_end(dir);
+}
+
+/* A namespace that goes while its disk is still read ahead */
+static void nvmetest_read_ahead_unplug(void *obj, void *data,
+                                       QGuestAllocator *alloc)
+{
+    char *dir = read_ahead_dir();
+    g_autofree char *disk = read_ahead_disk(dir, 64);
+    g_autofree char *more = g_strdup_printf(
+        ",cache=writeback,throttling.iops-read=10 -device nvme-ns,id=ahead,"
+        "drive=disk,bus=nvme0,nsid=2,read-ahead=%s/" READ_AHEAD_LIST, dir);
+    FlushTest t = {};
+    QTestState *qts;
+
+    start_reading(dir, 64, ",cache=writeback", far_reads());
+
+    qts = ahead_vm_start(&t, dir, disk, "drive=drv0", more);
+    nvme_submit(&t.sq[0], NVME_CMD_READ, 1, 2, t.buf, 0, 0, 7);
+    io_done(&t.sq[0], 1, NVME_SUCCESS);
+    qtest_qmp_assert_success(qts, "{ 'execute': 'device_del', 'arguments': "
+                             "{ 'id': 'ahead' } }");
+    qtest_qmp_eventwait(qts, "DEVICE_DELETED");
+    nvme_submit(&t.sq[0], NVME_CMD_READ, 2, 1, t.buf, 0, 0, 7);
+    io_done(&t.sq[0], 2, NVME_SUCCESS);
+
+    flush_test_end(&t);
+    qtest_quit(qts);
+    read_ahead_dir_end(dir);
+}
+
 static void nvme_register_nodes(void)
 {
     QOSGraphEdgeOptions opts = {
@@ -1811,6 +2066,30 @@ static void nvme_register_nodes(void)
         .edge.after_cmd_line = TRIM_DRIVE,
     });
 
+    qos_add_test("stall", "nvme", nvmetest_stall,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = FLUSH_DRIVE("stall", ""),
+    });
+    qos_add_test("stall-stop", "nvme", nvmetest_stall_stop,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=stall-stop",
+    });
+    qos_add_test("stall-save", "nvme", nvmetest_stall_save,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=stall-save",
+    });
+    qos_add_test("stall-unsaved", "nvme", nvmetest_stall_unsaved,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = FLUSH_DRIVE("stall-unsaved", ""),
+    });
+    qos_add_test("stall-end", "nvme", nvmetest_stall_end,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
+        .edge.after_cmd_line = FLUSH_DRIVE("stall-end", ""),
+    });
+
     qos_add_test("largest-command", "nvme", nvmetest_largest_command,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=largest-command",
@@ -1834,6 +2113,19 @@ static void nvme_register_nodes(void)
     qos_add_test("doorbell-saved", "nvme", nvmetest_doorbell_saved,
                  &(QOSGraphTestOptions) {
         .edge.extra_device_opts = "id=doorbell-saved",
+    });
+
+    qos_add_test("read-ahead", "nvme", nvmetest_read_ahead,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme-ahead",
+    });
+    qos_add_test("read-ahead-slow-disk", "nvme",
+                 nvmetest_read_ahead_slow_disk, &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme-ahead",
+    });
+    qos_add_test("read-ahead-unplug", "nvme", nvmetest_read_ahead_unplug,
+                 &(QOSGraphTestOptions) {
+        .edge.extra_device_opts = "id=nvme0",
     });
 
 #ifdef CONFIG_TRACE_LOG

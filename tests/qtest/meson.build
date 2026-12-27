@@ -98,6 +98,7 @@ qtests_i386 = \
    ['reims-graphics-load-test'] : []) +                                                     \
   (config_all_devices.has_key('CONFIG_REIMS_WLAN') ? ['reims-wlan-test'] : []) +            \
   (host_os != 'windows' ? ['save-shutdown-test'] : []) +                                    \
+  (host_os == 'linux' ? ['load-tsc-test'] : []) +                                           \
   (config_all_devices.has_key('CONFIG_USB_UHCI') ? ['usb-hcd-uhci-test'] : []) +            \
   (config_all_devices.has_key('CONFIG_USB_UHCI') and                                        \
    config_all_devices.has_key('CONFIG_USB_EHCI') ? ['usb-hcd-ehci-test'] : []) +            \
@@ -316,6 +317,8 @@ qtests_aarch64 = \
   (config_all_devices.has_key('CONFIG_VMAPPLE_VIRTIO_BLK') and
    config_all_devices.has_key('CONFIG_ARM_VIRT') ?
    ['vmapple-virtio-blk-test'] : []) + \
+  (config_all_accel.has_key('CONFIG_TCG') and host_os == 'linux' and
+   config_all_devices.has_key('CONFIG_ARM_VIRT') ? ['sync-write-test'] : []) + \
   (config_all_accel.has_key('CONFIG_HVF') and have_hmp and
    config_all_devices.has_key('CONFIG_ARM_VIRT') ? ['hvf-vcpu-exit-test'] : []) + \
   qtests_cxl +                                                                                  \
