@@ -266,6 +266,16 @@ typedef struct ReimsGraphicsHead {
     struct ReimsGraphicsReadJob *job; /* the read under way, to its BH */
 } ReimsGraphicsHead;
 
+/*
+ * How soon after an interrupt a display read starts, and how close together
+ * such refreshes may be. The guest's display pipe completes a present with
+ * an interrupt, so a read just after one finds the frame it showed; without
+ * it a quiet screen waited for the listener's next refresh (up to the VNC
+ * idle interval) and the read then waited for the refresh after it.
+ */
+#define REIMS_GRAPHICS_PCI_KICK_DELAY_MS 2
+#define REIMS_GRAPHICS_PCI_KICK_SPACING_MS 8
+
 struct ReimsGraphicsPCIState {
     PCIDevice parent_obj;
 
@@ -383,6 +393,11 @@ struct ReimsGraphicsPCIState {
     int pool_alive;         /* BQL protected: pieces not yet finalized */
     /* The populate of the pieces, set at realize: NULL where there is none. */
     ReimsGraphicsPrefault *prefault;
+
+    /* The display refresh an interrupt asks for (see the KICK constants). */
+    QEMUTimer *kick_timer;  /* made at realize, freed at the teardown */
+    bool kick_pending;      /* atomic: the timer is armed for one */
+    int64_t last_kick_ms;   /* BQL protected: the last kick's refresh */
 };
 
 QEMU_BUILD_BUG_ON(RVG_GRAPHICS_MSIX_VECTORS != 1);
@@ -423,6 +438,11 @@ static void reims_graphics_pci_raise_interrupt_cb(void *ctx, uint32_t vector)
     ReimsGraphicsInterruptJob *job;
     bool sent = false;
 
+    /* The display may have changed: read it soon. */
+    if (s->kick_timer && !qatomic_xchg(&s->kick_pending, true)) {
+        timer_mod(s->kick_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) +
+                                 REIMS_GRAPHICS_PCI_KICK_DELAY_MS);
+    }
     if (qatomic_load_acquire(&s->irqfd_on)) {
         event_notifier_set(&s->irqfd);
         return;
@@ -2481,6 +2501,60 @@ typedef struct ReimsGraphicsReadJob {
 
 static void reims_graphics_pci_read_done_bh(void *opaque);
 
+/*
+ * Whether the frame a read brought differs from the one the console shows.
+ * Runs on the read's end under the BQL, before the console gets the new one.
+ */
+static bool reims_graphics_pci_read_changed(ReimsGraphicsHead *head,
+                                            const ReimsGraphicsReadJob *job)
+{
+    DisplaySurface *surface = head->con ? qemu_console_surface(head->con) : NULL;
+    size_t stride = (size_t)job->width * 4;
+    uint32_t y;
+
+    if (job->status != RVG_OK || !surface ||
+        surface_width(surface) != (int)job->width ||
+        surface_height(surface) != (int)job->height ||
+        surface_format(surface) != PIXMAN_LE_x8r8g8b8) {
+        return true;
+    }
+    for (y = 0; y < job->height; y++) {
+        if (memcmp((const uint8_t *)surface_data(surface) +
+                   (size_t)y * surface_stride(surface),
+                   job->pixels + (size_t)y * stride, stride)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * An interrupt's refresh, KICK_DELAY after it, at least KICK_SPACING after
+ * the last one, and only after the reads under way have ended (their draw
+ * may have started before the frame was shown).
+ */
+static void reims_graphics_pci_kick(void *opaque)
+{
+    ReimsGraphicsPCIState *s = opaque;
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    uint32_t i;
+
+    for (i = 0; i < s->displays; i++) {
+        if (s->heads[i].reading) {
+            timer_mod(s->kick_timer, now + REIMS_GRAPHICS_PCI_KICK_DELAY_MS);
+            return;
+        }
+    }
+    if (now - s->last_kick_ms < REIMS_GRAPHICS_PCI_KICK_SPACING_MS) {
+        timer_mod(s->kick_timer,
+                  s->last_kick_ms + REIMS_GRAPHICS_PCI_KICK_SPACING_MS);
+        return;
+    }
+    s->last_kick_ms = now;
+    qatomic_set(&s->kick_pending, false);
+    qemu_display_refresh_now();
+}
+
 static int reims_graphics_pci_do_read(void *opaque)
 {
     ReimsGraphicsReadJob *job = opaque;
@@ -2532,6 +2606,8 @@ static void reims_graphics_pci_read_done_bh(void *opaque)
                       TYPE_REIMS_GRAPHICS_PCI, head->index,
                       rvg_status_message(job->status));
     } else if (job->frame && head->con) {
+        bool changed = reims_graphics_pci_read_changed(head, job);
+
         surface = qemu_create_displaysurface_from(job->width, job->height,
                                                   PIXMAN_LE_x8r8g8b8,
                                                   job->width * 4, job->pixels);
@@ -2542,6 +2618,13 @@ static void reims_graphics_pci_read_done_bh(void *opaque)
         /* The console frees the surface it had. */
         qemu_console_set_surface(head->con, surface);
         qemu_console_update_full(head->con);
+        /*
+         * A new frame goes out now, not at the listener's next refresh,
+         * which also starts the next read.
+         */
+        if (changed) {
+            qemu_display_refresh_now();
+        }
     } else {
         /* No new frame, or no console to show it. */
         rvg_display_frame_release(job->frame);
@@ -2727,6 +2810,10 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
     ReimsGraphicsHead *head;
     uint32_t i;
 
+    /* No refresh is asked for past this point; the timer is freed below. */
+    if (s->kick_timer) {
+        timer_del(s->kick_timer);
+    }
     if (quit && s->prefault) {
         reims_graphics_prefault_stop_ram(s->prefault);
     }
@@ -2811,6 +2898,14 @@ static void reims_graphics_pci_teardown(ReimsGraphicsPCIState *s, bool quit)
         bql_lock();
     } else {
         rvg_graphics_device_release(device);
+    }
+    /*
+     * No interrupt is raised past the release, so the kick timer goes now;
+     * its callback only asks for a refresh.
+     */
+    if (s->kick_timer) {
+        timer_free(s->kick_timer);
+        s->kick_timer = NULL;
     }
     WITH_QEMU_LOCK_GUARD(&s->event_lock) {
         while ((event = QSIMPLEQ_FIRST(&s->events)) != NULL) {
@@ -3864,6 +3959,8 @@ static void reims_graphics_pci_realize(PCIDevice *dev, Error **errp)
      * for.
      */
     s->pool = thread_pool_new();
+    s->kick_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
+                                 reims_graphics_pci_kick, s);
     for (i = 0; i < s->displays; i++) {
         ReimsGraphicsHead *head = &s->heads[i];
 

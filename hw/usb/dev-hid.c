@@ -267,7 +267,8 @@ static const USBDescIface desc_iface_keyboard2 = {
             .bEndpointAddress      = USB_DIR_IN | 0x01,
             .bmAttributes          = USB_ENDPOINT_XFER_INT,
             .wMaxPacketSize        = 8,
-            .bInterval             = 7, /* 2 ^ (8-1) * 125 usecs = 8 ms */
+            /* 1 ms, as the tablet: no key change waits for an 8 ms poll. */
+            .bInterval             = 4, /* 2 ^ (4-1) * 125 usecs = 1 ms */
         },
     },
 };

@@ -58,9 +58,14 @@
 #include "io/dns-resolver.h"
 #include "monitor/monitor.h"
 
-#define VNC_REFRESH_INTERVAL_BASE GUI_REFRESH_INTERVAL_DEFAULT
-#define VNC_REFRESH_INTERVAL_INC  50
-#define VNC_REFRESH_INTERVAL_MAX  GUI_REFRESH_INTERVAL_IDLE
+/*
+ * The VNC server is the frame source for a streamed display, so keep a
+ * steady 60 Hz while frames change and stop the idle back-off at 100 ms.
+ * A refresh starts the display's next read and sends the one before it.
+ */
+#define VNC_REFRESH_INTERVAL_BASE 16
+#define VNC_REFRESH_INTERVAL_INC  10
+#define VNC_REFRESH_INTERVAL_MAX  100
 static const struct timeval VNC_REFRESH_STATS = { 0, 500000 };
 static const struct timeval VNC_REFRESH_LOSSY = { 2, 0 };
 
@@ -3300,10 +3305,12 @@ static void vnc_refresh(DisplayChangeListener *dcl)
     }
 
     if (has_dirty && rects) {
-        vd->dcl.update_interval /= 2;
-        if (vd->dcl.update_interval < VNC_REFRESH_INTERVAL_BASE) {
-            vd->dcl.update_interval = VNC_REFRESH_INTERVAL_BASE;
-        }
+        /*
+         * Straight back to the base interval: halving the idle interval
+         * left the first frames after a quiet moment 50 and 25 ms apart,
+         * such as a key's echo or a menu opening.
+         */
+        vd->dcl.update_interval = VNC_REFRESH_INTERVAL_BASE;
     } else {
         vd->dcl.update_interval += VNC_REFRESH_INTERVAL_INC;
         if (vd->dcl.update_interval > VNC_REFRESH_INTERVAL_MAX) {
