@@ -434,6 +434,7 @@ static bool vm_waiting;
  */
 static bool vm_wait_cut;
 static bool vm_clocks_do_stop;
+static bool vm_clocks_do_hold;
 
 static int vm_halt(RunState state, bool send_stop)
 {
@@ -458,6 +459,16 @@ static int vm_halt(RunState state, bool send_stop)
 void vm_clocks_stop(void)
 {
     vm_clocks_do_stop = true;
+}
+
+void vm_clocks_hold(void)
+{
+    vm_clocks_do_hold = true;
+}
+
+bool vm_clocks_held(void)
+{
+    return vm_clocks_do_hold;
 }
 
 bool vm_waits(void)
@@ -497,13 +508,25 @@ static void vm_wait_cut_short(RunState state)
     vm_waiting = false;
 }
 
-static int do_vm_stop(RunState state, bool send_stop)
+static NotifierList settle_notifiers =
+    NOTIFIER_LIST_INITIALIZER(settle_notifiers);
+
+void vm_add_settle_notifier(Notifier *notifier)
+{
+    notifier_list_add(&settle_notifiers, notifier);
+}
+
+/* @to_save: whether the VM's state is saved after this */
+static int do_vm_stop(RunState state, bool send_stop, bool to_save)
 {
     int ret;
 
     vm_wait_cut_short(state);
     ret = vm_halt(state, send_stop);
 
+    if (to_save) {
+        notifier_list_notify(&settle_notifiers, NULL);
+    }
     bdrv_drain_all();
     /*
      * Even if vm_state_notify() return failure,
@@ -528,7 +551,7 @@ int vm_stop(RunState state)
         return 0;
     }
 
-    return do_vm_stop(state, true);
+    return do_vm_stop(state, true, state == RUN_STATE_SAVE_VM);
 }
 
 /**
@@ -602,13 +625,14 @@ void vm_resume(RunState state)
 int vm_stop_force_state(RunState state)
 {
     if (runstate_is_live(runstate_get())) {
-        return vm_stop(state);
+        return do_vm_stop(state, true, true);
     } else {
         int ret;
 
         vm_wait_cut_short(state);
         runstate_set(state);
 
+        notifier_list_notify(&settle_notifiers, NULL);
         bdrv_drain_all();
         /*
          * Make sure to return an error if the flush in a previous vm_stop()
@@ -1350,7 +1374,7 @@ int vm_shutdown(void)
         qemu_thread_create(&w.thread, "end-watch", end_watch, &w,
                            QEMU_THREAD_JOINABLE);
     }
-    ret = do_vm_stop(RUN_STATE_SHUTDOWN, false);
+    ret = do_vm_stop(RUN_STATE_SHUTDOWN, false, false);
     if (w.ms) {
         qemu_sem_post(&w.over);
         qemu_thread_join(&w.thread);
